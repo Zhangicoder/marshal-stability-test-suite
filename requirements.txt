@@ -1,0 +1,2 @@
+pytest>=8.0
+pycodestyle>=2.11
