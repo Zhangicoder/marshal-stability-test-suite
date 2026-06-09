@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import marshal
 import math
 import os
+import py_compile
 import random
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -167,6 +170,105 @@ def test_truncated_stream_raises_eof_error() -> None:
     data = dumps({"key": [1, 2, 3]})
     with pytest.raises(EOFError):
         marshal.loads(data[:-1])
+
+
+def test_code_object_is_stable_and_round_trips() -> None:
+    source = """
+def add(left, right):
+    return left + right
+
+result = add(19, 23)
+"""
+    code = compile(source, "sample_module.py", "exec")
+    first = dumps(code)
+
+    assert dumps(code) == first
+
+    loaded = marshal.loads(first)
+    namespace: dict[str, Any] = {}
+    exec(loaded, namespace)
+
+    assert isinstance(loaded, types.CodeType)
+    assert loaded.co_code == code.co_code
+    assert loaded.co_names == code.co_names
+    assert namespace["result"] == 42
+
+
+def test_pyc_marshal_payload_loads_to_code_object(tmp_path: Path) -> None:
+    source_path = tmp_path / "sample_module.py"
+    pyc_path = tmp_path / "sample_module.pyc"
+    source_path.write_text(
+        "VALUE = sum([1, 2, 3])\n"
+        "def get_value():\n"
+        "    return VALUE\n",
+        encoding="utf-8",
+    )
+
+    py_compile.compile(
+        str(source_path),
+        cfile=str(pyc_path),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+    )
+
+    pyc_bytes = pyc_path.read_bytes()
+    code = marshal.loads(pyc_bytes[16:])
+    namespace: dict[str, Any] = {}
+    exec(code, namespace)
+
+    assert pyc_bytes.startswith(importlib.util.MAGIC_NUMBER)
+    assert isinstance(code, types.CodeType)
+    assert namespace["get_value"]() == 6
+
+
+def test_recompiled_pyc_marshal_payload_is_stable(tmp_path: Path) -> None:
+    source_path = tmp_path / "stable_module.py"
+    first_pyc = tmp_path / "first.pyc"
+    second_pyc = tmp_path / "second.pyc"
+    source_path.write_text(
+        "def square(value):\n"
+        "    return value * value\n"
+        "ANSWER = square(7)\n",
+        encoding="utf-8",
+    )
+
+    for pyc_path in [first_pyc, second_pyc]:
+        py_compile.compile(
+            str(source_path),
+            cfile=str(pyc_path),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+
+    first_payload = first_pyc.read_bytes()[16:]
+    second_payload = second_pyc.read_bytes()[16:]
+
+    assert hashlib.sha256(first_payload).digest() == hashlib.sha256(
+        second_payload
+    ).digest()
+
+
+@pytest.mark.parametrize("data", [
+    b"",
+    b"\xff",
+    b"?not-a-valid-type-tag",
+    b"s\xff\xff\xff\x7f",
+    b"[\x02\x00\x00\x00i\x01\x00",
+])
+def test_malformed_streams_raise_clean_exceptions(data: bytes) -> None:
+    with pytest.raises((EOFError, ValueError)):
+        marshal.loads(data)
+
+
+def test_random_malformed_streams_do_not_load_successfully() -> None:
+    rng = random.Random(20260609)
+    for _ in range(100):
+        data = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 32)))
+        try:
+            value = marshal.loads(data)
+        except (EOFError, ValueError):
+            continue
+        assert dumps(value) != data
 
 
 def random_value(rng: random.Random, depth: int = 0) -> Any:
