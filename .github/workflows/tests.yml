@@ -1,4 +1,4 @@
-name: marshal-stability-test-suite
+name: marshal-stability-test
 
 on:
   push:
